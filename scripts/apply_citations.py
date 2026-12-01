@@ -7,26 +7,71 @@ from pathlib import Path
 import re
 import sys
 from tempfile import TemporaryDirectory
+from urllib.parse import unquote
+
+
+def locate_edit(manuscript, edit):
+    anchor = edit.get('anchor')
+    if anchor is None:
+        return edit
+    if not isinstance(anchor, str) or not anchor or 'start' in edit or 'end' in edit:
+        raise ValueError('use either absolute offsets or a nonempty anchor with relative offsets')
+    offset = manuscript.find(anchor)
+    if offset < 0 or manuscript.find(anchor, offset + 1) >= 0:
+        raise ValueError(f'anchor is absent or ambiguous at {edit["location"]}')
+    start, end = edit['anchor_start'], edit['anchor_end']
+    if type(start) is not int or type(end) is not int or not 0 <= start <= end <= len(anchor):
+        raise ValueError(f'invalid anchor offsets at {edit["location"]}')
+    return dict(edit, start=offset + start, end=offset + end)
+
+
+def format_marker(numbers, style, compress):
+    ordered = sorted(numbers)
+    runs = []
+    for number in ordered:
+        if runs and runs[-1][-1] + 1 == number:
+            runs[-1].append(number)
+        else:
+            runs.append([number])
+    parts = []
+    for run in runs:
+        if compress and len(run) >= 3:
+            parts.append(f'{run[0]}–{run[-1]}')
+        else:
+            parts.extend(map(str, run))
+    opening, closing = {'brackets': ('[', ']'), 'parentheses': ('(', ')'),
+                        'superscript': ('<sup>', '</sup>')}[style]
+    return opening + ', '.join(parts) + closing
 
 
 def reconcile(manuscript, plan):
     references = plan['references']
     aliases = plan.get('aliases', {})
+    style = plan.get('marker_style', 'brackets')
+    if style not in ('brackets', 'parentheses', 'superscript'):
+        raise ValueError(f'unknown marker style: {style}')
     for alias, decision in aliases.items():
         if alias in references or decision['target'] not in references or not decision['basis'].strip():
             raise ValueError(f'invalid alias decision: {alias}')
+    dois = {}
     for key, record in references.items():
         for field in ('entry', 'source'):
             value = record[field]
             if not value.strip() or len(value.splitlines()) != 1:
                 raise ValueError(f'invalid {field} for {key}')
+        doi = record.get('doi')
+        if doi:
+            doi = re.sub(r'^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)', '', unquote(doi.strip()), flags=re.I)
+            if re.fullmatch(r'10\.\d{4,9}/\S+', doi):
+                dois.setdefault(doi.casefold(), []).append(key)
 
     numbers = {}
     changes = []
     pieces = []
     previous_end = 0
     previous_start = -1
-    for edit in sorted(plan['edits'], key=lambda item: item['start']):
+    edits = [locate_edit(manuscript, edit) for edit in plan['edits']]
+    for edit in sorted(edits, key=lambda item: item['start']):
         start, end = edit['start'], edit['end']
         if type(start) is not int or type(end) is not int:
             raise ValueError('citation offsets must be integers')
@@ -47,7 +92,7 @@ def reconcile(manuscript, plan):
             cited_numbers.add(number)
             evidence.append(dict(citation, canonical_id=key, number=number, source=references[key]['source']))
         if cited_numbers:
-            marker = '[' + ', '.join(map(str, sorted(cited_numbers))) + ']'
+            marker = format_marker(cited_numbers, style, plan.get('compress_ranges', False))
             replacement = edit.get('prefix', '') + marker + edit.get('suffix', '')
         else:
             if not original or not edit.get('reason', '').strip():
@@ -75,8 +120,9 @@ def reconcile(manuscript, plan):
         'normalized_manuscript_sha256': hashlib.sha256(manuscript.encode('utf-8')).hexdigest(),
         'changes': changes,
         'aliases': aliases,
-        'bibliography': [dict(id=key, number=number, **references[key]) for key, number in numbers.items()],
+        'bibliography': [dict(references[key], id=key, number=number) for key, number in numbers.items()],
         'uncited_ids': [key for key in references if key not in numbers],
+        'duplicate_doi_candidates': {doi: ids for doi, ids in dois.items() if len(ids) > 1},
     }
     return ''.join(pieces), '\n'.join(bibliography), audit
 
